@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Poe Full Chat Archiver
 // @namespace    http://tampermonkey.net/
-// @version      5.2.0
-// @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images.
+// @version      5.3.0
+// @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images and videos.
 // @match        https://poe.com/*
 // @grant        none
 // @run-at       document-idle
@@ -14,7 +14,7 @@
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // Poe Full Chat Archiver
-  // v5.2.0 — Inline Base64 images, [PoeArchiver] logs, MathML & code-header support
+  // v5.3.0 — Inline Base64 images & videos, MathML & code-header support
 
   const CFG = {
     initialDelayMs: 3000,
@@ -22,7 +22,7 @@
     logEvery: 1,
     debug: false,
 
-    // 'dom' (recommended: instant, Firefox-safe, preserves rich HTML, images, math & attachments)
+    // 'dom' (recommended: instant, Firefox-safe, preserves rich HTML, images, videos, math & attachments)
     // 'clipboard' (uses Poe's copy button/menu first, falls back to 'dom')
     extractionMode: 'dom',
     copyDelayMs: 300,
@@ -31,6 +31,11 @@
     inlineImagesAsBase64: true,
     imageFetchConcurrency: 4,
     imageFetchTimeoutMs: 20000,
+
+    // Fetch chat videos and embed them inline as Base64 data URIs or fall back to remote URL on failure
+    inlineVideosAsBase64: true,
+    maxInlineVideoSizeMB: -1,
+    videoFetchTimeoutMs: 60000,
 
     removeLastMessage: false
   };
@@ -110,6 +115,7 @@
     botSubText: '[class*="BotHeader_subText"]',
     referencedMessage: '[class*="ReferencedMessage_container"]',
     attachmentsWrapper: '[class*="Attachments_attachments"]',
+    videoAttachmentsWrapper: '[class*="Attachments_videoAttachment"]',
     metadataContainer: '[class*="Message_messageMetadataContainer"]',
     metadataText: '[class*="Message_messageMetadataText"]',
     thinkingBlock: '[class*="MarkdownThinkingBlock_root"]'
@@ -129,12 +135,13 @@
     'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE',
     'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
     'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD',
-    'A', 'IMG', 'DETAILS', 'SUMMARY', 'DIV', 'SPAN'
+    'A', 'IMG', 'VIDEO', 'SOURCE', 'DETAILS', 'SUMMARY', 'DIV', 'SPAN'
   ]);
 
   const PRESERVED_CLASSES = new Set([
     'thinking-block',
     'chat-image',
+    'chat-video',
     'code-lang',
     'math-block'
   ]);
@@ -246,8 +253,35 @@
     return resolveUrl(candidate);
   }
 
-  // --- Background Base64 Image Fetcher & Concurrency Pool ---
+  function getVideoInfoFromElement(video) {
+    if (!isElement(video)) return { url: '', type: 'video/mp4' };
+    const sourceEl = video.querySelector('source[src]');
+    const sourceSrc = norm(sourceEl?.getAttribute('src'));
+    const directSrc = norm(video.getAttribute('src'));
+    const currentSrc = norm(video.currentSrc);
+
+    const candidate =
+      (sourceSrc && !sourceSrc.startsWith('blob:') ? sourceSrc : '') ||
+      (directSrc && !directSrc.startsWith('blob:') ? directSrc : '') ||
+      (currentSrc && !currentSrc.startsWith('blob:') ? currentSrc : '') ||
+      sourceSrc ||
+      directSrc ||
+      currentSrc;
+
+    const type =
+      norm(sourceEl?.getAttribute('type')) ||
+      norm(video.getAttribute('type')) ||
+      'video/mp4';
+
+    return {
+      url: resolveUrl(candidate),
+      type
+    };
+  }
+
+  // --- Background Base64 Media Fetcher & Concurrency Pool ---
   const imageDataPromises = new Map();
+  const videoDataPromises = new Map();
   const fetchQueue = [];
   let activeImageFetches = 0;
 
@@ -412,6 +446,127 @@
     return imageDataPromises.get(url);
   }
 
+  async function sniffVideoMime(blob, url, declaredType = 'video/mp4') {
+    if (blob.type && blob.type.startsWith('video/')) {
+      return blob.type;
+    }
+    try {
+      const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      // MP4 / ISO Base Media File Format ('ftyp' at offset 4)
+      if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+        return 'video/mp4';
+      }
+      // WebM / Matroska (0x1A 0x45 0xDF 0xA3)
+      if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+        return 'video/webm';
+      }
+      // Ogg ('OggS')
+      if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+        return 'video/ogg';
+      }
+    } catch {}
+
+    if (/\.webm(?:$|\?)/i.test(url)) return 'video/webm';
+    if (/\.ogg|\.ogv(?:$|\?)/i.test(url)) return 'video/ogg';
+    if (/\.mov(?:$|\?)/i.test(url)) return 'video/quicktime';
+    if (declaredType && declaredType.startsWith('video/')) return declaredType;
+    return 'video/mp4';
+  }
+
+  async function videoBlobToDataUrl(blob, url, declaredType) {
+    const mime = await sniffVideoMime(blob, url, declaredType);
+    const normalizedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
+
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Empty FileReader result for video'));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error('FileReader error for video'));
+      reader.readAsDataURL(normalizedBlob);
+    });
+  }
+
+  async function fetchVideoBlobWithTimeout(url, fetchOpts) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CFG.videoFetchTimeoutMs);
+    const maxBytes =
+      typeof CFG.maxInlineVideoSizeMB === 'number' && CFG.maxInlineVideoSizeMB > 0
+        ? CFG.maxInlineVideoSizeMB * 1024 * 1024
+        : -1;
+
+    try {
+      const resp = await fetch(url, { ...fetchOpts, signal: ctrl.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const contentType = lower(resp.headers.get('content-type') || '');
+      if (contentType.includes('text/html')) {
+        throw new Error('Unexpected HTML response instead of video');
+      }
+      if (maxBytes > 0) {
+        const contentLen = Number(resp.headers.get('content-length') || 0);
+        if (contentLen > maxBytes) {
+          throw new Error(
+            `Video size (${(contentLen / (1024 * 1024)).toFixed(1)} MB) exceeds maxInlineVideoSizeMB (${CFG.maxInlineVideoSizeMB} MB)`
+          );
+        }
+      }
+      const blob = await resp.blob();
+      if (maxBytes > 0 && blob.size > maxBytes) {
+        throw new Error(
+          `Video size (${(blob.size / (1024 * 1024)).toFixed(1)} MB) exceeds maxInlineVideoSizeMB (${CFG.maxInlineVideoSizeMB} MB)`
+        );
+      }
+      return blob;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function downloadVideoAsDataUrl(url, declaredType = 'video/mp4') {
+    if (!url || url.startsWith('data:')) return url;
+
+    // 1. Standard CORS fetch
+    try {
+      const blob = await fetchVideoBlobWithTimeout(url, { mode: 'cors', credentials: 'omit' });
+      return await videoBlobToDataUrl(blob, url, declaredType);
+    } catch (e1) {
+      if (/exceeds maxInlineVideoSizeMB/i.test(e1?.message || '')) {
+        log(`Skipping Base64 for video (keeping remote URL): ${url} — ${e1.message}`);
+        return url;
+      }
+      logd('Standard fetch failed for video, retrying with cache reload:', url, e1?.message || e1);
+    }
+
+    // 2. Bypass non-CORS browser cache entry (created when <video> loaded without crossorigin attr)
+    try {
+      const blob = await fetchVideoBlobWithTimeout(url, {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'reload'
+      });
+      return await videoBlobToDataUrl(blob, url, declaredType);
+    } catch (e2) {
+      log(`Could not convert video to Base64 (keeping remote URL): ${url}`, e2?.message || e2);
+      return url;
+    }
+  }
+
+  function queueVideoFetch(rawUrl, declaredType = 'video/mp4') {
+    const url = resolveUrl(rawUrl);
+    if (!CFG.inlineVideosAsBase64 || !url || url.startsWith('data:')) {
+      return Promise.resolve(url);
+    }
+    if (!videoDataPromises.has(url)) {
+      const p = enqueueTask(() => downloadVideoAsDataUrl(url, declaredType));
+      videoDataPromises.set(url, p);
+    }
+    return videoDataPromises.get(url);
+  }
+
   // --- DOM Helpers ---
   function getChatRoot() {
     return qOne(document, SEL.chatRoot) || document;
@@ -446,6 +601,26 @@
 
   function isIncompleteMessage(container) {
     return container?.getAttribute('data-complete') === 'false';
+  }
+
+  function hasUnloadedVideo(container) {
+    if (!isElement(container)) return false;
+    const videoNodes = qAll(container, [
+      SEL.videoAttachmentsWrapper,
+      '[class*="VideoPlayer_videoContainer"]',
+      '[class*="VideoPlayer_mediaPlayer"]',
+      '[data-media-type="video"]',
+      'video'
+    ]).filter((el) => !el.closest(SEL.referencedMessage));
+
+    if (videoNodes.length === 0) return false;
+
+    const videos = Array.from(container.querySelectorAll('video')).filter(
+      (v) => !v.closest(SEL.referencedMessage)
+    );
+    if (videos.length === 0) return true;
+
+    return videos.some((v) => !getVideoInfoFromElement(v).url);
   }
 
   function isUserMessage(container) {
@@ -493,7 +668,11 @@
       .filter((img) => !isUiDecorationImage(img))
       .map((img) => getImageUrlFromElement(img))
       .join('|');
-    const text = `${norm(container.textContent).replace(/\s+/g, ' ').toLowerCase()}|${imgUrls}`;
+    const videoUrls = Array.from(container.querySelectorAll('video'))
+      .map((v) => getVideoInfoFromElement(v).url)
+      .filter(Boolean)
+      .join('|');
+    const text = `${norm(container.textContent).replace(/\s+/g, ' ').toLowerCase()}|${imgUrls}|${videoUrls}`;
     const rolePrefix = isContextBreak(container) ? 'sys' : isUserMessage(container) ? 'u' : 'b';
     return `${rolePrefix}-${fnv1a(text)}`;
   }
@@ -664,6 +843,9 @@
       const href = tag === 'A' ? el.getAttribute('href') : null;
       const rawSrc = tag === 'IMG' ? getImageUrlFromElement(el) : null;
       const alt = tag === 'IMG' ? el.getAttribute('alt') : null;
+      const videoInfo = tag === 'VIDEO' ? getVideoInfoFromElement(el) : null;
+      const sourceSrc = tag === 'SOURCE' ? resolveUrl(el.getAttribute('src')) : null;
+      const sourceType = tag === 'SOURCE' ? norm(el.getAttribute('type')) || 'video/mp4' : null;
       const start = tag === 'OL' ? el.getAttribute('start') : null;
       const colspan = (tag === 'TD' || tag === 'TH') ? el.getAttribute('colspan') : null;
       const rowspan = (tag === 'TD' || tag === 'TH') ? el.getAttribute('rowspan') : null;
@@ -688,6 +870,29 @@
         el.setAttribute('class', 'chat-image');
         el.setAttribute('src', rawSrc);
         if (alt) el.setAttribute('alt', alt);
+      }
+      if (tag === 'VIDEO') {
+        if (!videoInfo || !videoInfo.url) {
+          el.remove();
+          continue;
+        }
+        queueVideoFetch(videoInfo.url, videoInfo.type);
+        el.setAttribute('class', 'chat-video');
+        el.setAttribute('controls', '');
+        el.setAttribute('preload', 'metadata');
+        el.setAttribute('playsinline', '');
+        if (!el.querySelector('source')) {
+          el.setAttribute('src', videoInfo.url);
+        }
+      }
+      if (tag === 'SOURCE') {
+        if (!sourceSrc) {
+          el.remove();
+          continue;
+        }
+        queueVideoFetch(sourceSrc, sourceType);
+        el.setAttribute('src', sourceSrc);
+        if (sourceType) el.setAttribute('type', sourceType);
       }
       if (start) el.setAttribute('start', start);
       if (colspan) el.setAttribute('colspan', colspan);
@@ -714,19 +919,32 @@
       refImgs.push(`<img class="chat-image" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"/>`);
     });
 
-    if (!refBody && !refImgs.length) return '';
+    const refVideos = [];
+    ref.querySelectorAll('video').forEach((video) => {
+      const { url, type } = getVideoInfoFromElement(video);
+      if (!url) return;
+      queueVideoFetch(url, type);
+      refVideos.push(
+        `<video class="chat-video" controls preload="metadata" playsinline><source src="${escapeHtml(url)}" type="${escapeHtml(type)}"/></video>`
+      );
+    });
+
+    if (!refBody && !refImgs.length && !refVideos.length) return '';
 
     return `<div class="quoted-reply">
       <div class="quoted-author">${escapeHtml(refAuthor)}</div>
       ${refBody ? `<div class="quoted-body">${escapeHtml(refBody)}</div>` : ''}
       ${refImgs.join('')}
+      ${refVideos.join('')}
     </div>`;
   }
 
   function extractAttachmentsAndExtraImagesHtml(container, proseEl) {
     const imageItems = [];
+    const videoItems = [];
     const fileItems = [];
     const seenImgUrls = new Set();
+    const seenVideoUrls = new Set();
 
     const addImageElem = (img) => {
       if (isUiDecorationImage(img)) return;
@@ -741,14 +959,28 @@
       );
     };
 
-    // 1. Attachments container (both inline image attachments and downloadable file cards)
-    const wraps = qAll(container, SEL.attachmentsWrapper).filter(
+    const addVideoElem = (video) => {
+      const { url, type } = getVideoInfoFromElement(video);
+      if (!url || seenVideoUrls.has(url)) return;
+      seenVideoUrls.add(url);
+      queueVideoFetch(url, type);
+
+      videoItems.push(
+        `<video class="chat-video" controls preload="metadata" playsinline><source src="${escapeHtml(url)}" type="${escapeHtml(type)}"/></video>`
+      );
+    };
+
+    // 1. Attachments container (inline image attachments, video attachments, and downloadable file cards)
+    const wraps = qAll(container, [SEL.attachmentsWrapper, SEL.videoAttachmentsWrapper]).filter(
       (w) => !w.closest(SEL.referencedMessage)
     );
 
     for (const wrap of wraps) {
       // Image attachments (e.g., <img class="FileInfo_interactiveImage__... Attachments_attachment__...">)
       wrap.querySelectorAll('img').forEach(addImageElem);
+
+      // Video attachments (e.g., <div class="Attachments_videoAttachment__..."><video><source src="..."></video></div>)
+      wrap.querySelectorAll('video').forEach(addVideoElem);
 
       // Non-image file attachments (e.g., PDF / HTML / TXT cards)
       wrap.querySelectorAll('a[href], [class*="FileInfo_fileInfo"]').forEach((node) => {
@@ -779,19 +1011,40 @@
       });
     }
 
-    // 2. Any bot-generated or media images inside Message_bubbleContent outside Prose_prose & Attachments
+    // 2. Any bot-generated or media images/videos inside Message_bubbleContent outside Prose_prose & Attachments
     const bubble = container.querySelector(SEL.bubbleContent);
     if (bubble) {
       bubble.querySelectorAll('img').forEach((img) => {
         if (proseEl && proseEl.contains(img)) return;
-        if (img.closest(SEL.attachmentsWrapper) || img.closest(SEL.referencedMessage)) return;
+        if (
+          img.closest(SEL.attachmentsWrapper) ||
+          img.closest(SEL.videoAttachmentsWrapper) ||
+          img.closest(SEL.referencedMessage)
+        ) {
+          return;
+        }
         addImageElem(img);
+      });
+
+      bubble.querySelectorAll('video').forEach((video) => {
+        if (proseEl && proseEl.contains(video)) return;
+        if (
+          video.closest(SEL.attachmentsWrapper) ||
+          video.closest(SEL.videoAttachmentsWrapper) ||
+          video.closest(SEL.referencedMessage)
+        ) {
+          return;
+        }
+        addVideoElem(video);
       });
     }
 
     const parts = [];
     if (imageItems.length) {
       parts.push(`<div class="image-attachments">${imageItems.join('\n')}</div>`);
+    }
+    if (videoItems.length) {
+      parts.push(`<div class="video-attachments">${videoItems.join('\n')}</div>`);
     }
     if (fileItems.length) {
       parts.push(`<div class="attachments">${fileItems.join('')}</div>`);
@@ -1038,7 +1291,7 @@
 
     for (let i = 0; i < containers.length; i++) {
       const container = containers[i];
-      if (!allowIncomplete && isIncompleteMessage(container)) {
+      if (!allowIncomplete && (isIncompleteMessage(container) || hasUnloadedVideo(container))) {
         continue;
       }
 
@@ -1123,6 +1376,61 @@
     }
 
     log(`Embedded ${embeddedCount} image instance(s) into HTML.`);
+  }
+
+  async function embedBase64VideosIntoMessages(messages) {
+    if (!CFG.inlineVideosAsBase64) return;
+
+    const neededVideos = new Map();
+    const probeTpl = document.createElement('template');
+
+    for (const msg of messages) {
+      if (!msg.html || !msg.html.includes('<video')) continue;
+      probeTpl.innerHTML = msg.html;
+      probeTpl.content.querySelectorAll('video[src], video source[src]').forEach((el) => {
+        const src = resolveUrl(el.getAttribute('src'));
+        const type = norm(el.getAttribute('type')) || 'video/mp4';
+        if (src && !src.startsWith('data:')) {
+          neededVideos.set(src, type);
+        }
+      });
+    }
+
+    if (neededVideos.size === 0) return;
+
+    log(`Embedding ${neededVideos.size} video(s) as inline Base64...`);
+
+    const resolvedMap = new Map();
+    await Promise.all(
+      Array.from(neededVideos.entries()).map(async ([url, type]) => {
+        const dataUrl = await queueVideoFetch(url, type);
+        resolvedMap.set(url, dataUrl);
+      })
+    );
+
+    let embeddedCount = 0;
+    for (const msg of messages) {
+      if (!msg.html || !msg.html.includes('<video')) continue;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = msg.html;
+      let changed = false;
+
+      tpl.content.querySelectorAll('video[src], video source[src]').forEach((el) => {
+        const src = resolveUrl(el.getAttribute('src'));
+        const replacement = resolvedMap.get(src);
+        if (replacement && replacement !== src) {
+          el.setAttribute('src', replacement);
+          changed = true;
+          if (replacement.startsWith('data:')) embeddedCount++;
+        }
+      });
+
+      if (changed) {
+        msg.html = tpl.innerHTML;
+      }
+    }
+
+    log(`Embedded ${embeddedCount} video instance(s) into HTML.`);
   }
 
   function sortMessagesChronologically(messages) {
@@ -1219,6 +1527,9 @@
   .chat-image, .content img { display: block; max-width: 100%; height: auto; border-radius: 10px; margin: 8px 0; box-shadow: 0 1px 4px rgba(0,0,0,.16); }
   .image-attachments { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .image-attachments .chat-image { margin: 0; }
+  .chat-video, .content video { display: block; width: 100%; max-width: 100%; max-height: 540px; height: auto; border-radius: 10px; margin: 8px 0; background: #000; box-shadow: 0 1px 4px rgba(0,0,0,.16); }
+  .video-attachments { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; width: 100%; }
+  .video-attachments .chat-video { margin: 0; }
   .quoted-reply { margin-bottom: 10px; padding: 8px 10px; border-left: 3px solid rgba(128,128,128,.55); background: rgba(0,0,0,.06); border-radius: 6px; font-size: 13px; }
   .message.user .quoted-reply { border-left-color: rgba(255,255,255,.75); background: rgba(0,0,0,.18); }
   .quoted-author { font-weight: 600; margin-bottom: 3px; }
@@ -1246,9 +1557,52 @@
 </html>`;
   }
 
+  function countPendingUnloadedVideos() {
+    const containers = getVisibleMessageContainers();
+    let count = 0;
+    for (const c of containers) {
+      const id = getContainerId(c);
+      if (seen.has(id)) continue;
+      if (hasUnloadedVideo(c)) count++;
+    }
+    return count;
+  }
+
+  function chatHasVideos() {
+    if (videoDataPromises.size > 0) return true;
+    if (results.some((r) => r.html && r.html.includes('<video'))) return true;
+    const root = getChatRoot();
+    return Boolean(
+      qOne(root, [
+        SEL.videoAttachmentsWrapper,
+        '[class*="VideoPlayer_videoContainer"]',
+        '[class*="VideoPlayer_mediaPlayer"]',
+        '[data-media-type="video"]',
+        'video'
+      ])
+    );
+  }
+
+  function isElementInViewport(el) {
+    if (!isElement(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight;
+  }
+
   function botInfoVisible() {
     const root = getChatRoot();
-    return Boolean(qOne(root, SEL.botInfo));
+    const botInfoEl = qOne(root, SEL.botInfo);
+    if (!botInfoEl) return false;
+
+    if (countPendingUnloadedVideos() > 0) {
+      return false;
+    }
+
+    if (chatHasVideos() && !isElementInViewport(botInfoEl)) {
+      return false;
+    }
+
+    return true;
   }
 
   async function buildAndDownload() {
@@ -1260,6 +1614,7 @@
     }
 
     await embedBase64ImagesIntoMessages(sortedMsgs);
+    await embedBase64VideosIntoMessages(sortedMsgs);
 
     const timeline = buildTimelineWithDates(sortedMsgs);
     const title = getChatTitle();
@@ -1309,7 +1664,7 @@
 
   async function run() {
     console.clear?.();
-    console.log('%cPoe Archiver v5.2.0 starting…', 'color:#0b6; font-weight:bold');
+    console.log('%cPoe Archiver v5.3.0 starting…', 'color:#0b6; font-weight:bold');
 
     if (CFG.initialDelayMs > 0) {
       log(`Waiting for initial delay of ${CFG.initialDelayMs}ms...`);
@@ -1327,22 +1682,30 @@
 
     while (true) {
       if (__controller.stopFlag) break;
+
+      await scrapeVisible(false);
+
       if (botInfoVisible()) {
         log('Bot info card visible (top of chat reached). Finalizing...');
         break;
       }
 
       loops++;
-      await scrapeVisible(false);
       await sleep(CFG.scrapeIntervalMs);
+      await scrapeVisible(false);
 
       const msgCount = results.length;
+      const pendingVideos = countPendingUnloadedVideos();
       if (loops % CFG.logEvery === 0) {
+        const videoNote =
+          pendingVideos > 0
+            ? ` (${pendingVideos} unloaded video(s) remaining — scroll up to the top)`
+            : ' (keep scrolling up)';
         if (msgCount > lastMsgCount) {
-          log(`Loop ${loops} — messages: ${msgCount} (+${msgCount - lastMsgCount})`);
+          log(`Loop ${loops} — messages: ${msgCount} (+${msgCount - lastMsgCount})${pendingVideos > 0 ? videoNote : ''}`);
           lastMsgCount = msgCount;
         } else {
-          log(`Loop ${loops} — messages: ${msgCount} (keep scrolling up)`);
+          log(`Loop ${loops} — messages: ${msgCount}${videoNote}`);
         }
       }
     }

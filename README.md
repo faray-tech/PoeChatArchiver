@@ -83,8 +83,11 @@ You can customize the behavior of both scripts by editing their configuration ob
 | `scrapeIntervalMs` | `1200` | Interval (in ms) between DOM scraping passes while scrolling. |
 | `extractionMode` | `'dom'` | 'dom' (recommended: instant, preserves rich HTML, math, images, and attachments) or 'clipboard' (clicks Poe's copy menu per message, falls back to 'dom'). |
 | `inlineImagesAsBase64` | `true` | Downloads chat & attachment images in the background and embeds them as Base64 data URIs so the HTML file works completely offline. |
-| `imageFetchConcurrency` | `4` | Maximum number of parallel image downloads. |
+| `imageFetchConcurrency` | `4` | Maximum number of parallel media downloads. |
 | `imageFetchTimeoutMs` | `20000` | Timeout (in ms) per image download before falling back. |
+| `inlineVideosAsBase64` | `true` | Downloads embedded chat videos in the background and embeds them as Base64 data URIs (falls back to the remote URL if downloading fails). |
+| `maxInlineVideoSizeMB` | `-1` | Maximum size (in MB) per video for Base64 embedding (`-1` disables the size limit). |
+| `videoFetchTimeoutMs` | `60000` | Timeout (in ms) per video download before falling back to the remote URL. |
 | `removeLastMessage` | `true` | Removes the very last (newest) message from the final export. Set to false if you want to keep the final message in the chat. |
 | `debug` | `false` | Enables verbose per-message logging in the console. |
 
