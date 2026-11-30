@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Poe Full Chat Archiver
 // @namespace    http://tampermonkey.net/
-// @version      5.1.0
+// @version      5.2.0
 // @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images.
 // @match        https://poe.com/*
 // @grant        none
@@ -14,7 +14,7 @@
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // Poe Full Chat Archiver
-  // v5.1.0 — Inline Base64 images, [PoeArchiver] logs, MathML & code-header support
+  // v5.2.0 — Inline Base64 images, [PoeArchiver] logs, MathML & code-header support
 
   const CFG = {
     initialDelayMs: 3000,
@@ -102,10 +102,12 @@
     contextBreak: '[data-button-chat-break], [class*="UndoContextClearButton"], [class*="Message_chatBreak"]',
     contextBreakLabel: '[class*="Message_chatBreakLabel"]',
     botAuthorName: [
-      '[class*="LeftSideMessageHeader_"] [class*="BotHeader_name"]',
-      '[class*="BotMessageHeader_"] [class*="BotHeader_name"]',
-      '[class*="BotHeader_name"]'
+      '[class*="LeftSideMessageHeader_"] [class*="BotHeader_name__"]',
+      '[class*="BotMessageHeader_"] [class*="BotHeader_name__"]',
+      '[class*="BotHeader_name__"]',
+      '[class*="BotHeader_name"]:not([class*="BotHeader_nameUnderline"])'
     ],
+    botSubText: '[class*="BotHeader_subText"]',
     referencedMessage: '[class*="ReferencedMessage_container"]',
     attachmentsWrapper: '[class*="Attachments_attachments"]',
     metadataContainer: '[class*="Message_messageMetadataContainer"]',
@@ -421,6 +423,11 @@
     return norm(document.title.replace(/\s*[-–|]\s*Poe\s*$/i, '')) || 'Poe Chat';
   }
 
+  function getChatId() {
+    const match = location.pathname.match(/\/chat\/([^/?#]+)/i);
+    return match ? norm(match[1]) : '';
+  }
+
   function closestMessageContainer(node) {
     if (!isElement(node)) return null;
     for (const sel of SEL.messageContainer) {
@@ -491,6 +498,16 @@
     return `${rolePrefix}-${fnv1a(text)}`;
   }
 
+  function extractBotNameText(node) {
+    if (!isElement(node)) return '';
+    if (!node.querySelector(SEL.botSubText)) {
+      return norm(node.textContent);
+    }
+    const clone = node.cloneNode(true);
+    clone.querySelectorAll(SEL.botSubText).forEach((el) => el.remove());
+    return norm(clone.textContent);
+  }
+
   function getAuthorLabel(container, isUser, variant) {
     if (variant === 'system') return 'System';
     if (isUser) return 'User';
@@ -499,7 +516,7 @@
       (n) => !n.closest(SEL.referencedMessage)
     );
     for (const node of botNodes) {
-      const name = norm(node.textContent);
+      const name = extractBotNameText(node);
       if (name) return name;
     }
 
@@ -684,7 +701,7 @@
     const ref = container.querySelector(SEL.referencedMessage);
     if (!ref) return '';
 
-    const refAuthor = norm(qOne(ref, '[class*="BotHeader_name"]')?.textContent) || 'Zitat';
+    const refAuthor = extractBotNameText(qOne(ref, SEL.botAuthorName)) || 'Zitat';
     const refBody = norm(qOne(ref, '[class*="ReferencedMessage_text"]')?.textContent);
 
     const refImgs = [];
@@ -1246,12 +1263,14 @@
 
     const timeline = buildTimelineWithDates(sortedMsgs);
     const title = getChatTitle();
+    const chatId = getChatId();
     const html = buildHtml(timeline, title);
 
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const safeName = title.replace(/[\\/:*?"<>|]+/g, '_');
+    const rawFileName = chatId ? `${title} [${chatId}]` : title;
+    const safeName = rawFileName.replace(/[\\/:*?"<>|]+/g, '_');
     a.href = url;
     a.download = `${safeName}.html`;
     document.body.appendChild(a);
@@ -1290,7 +1309,7 @@
 
   async function run() {
     console.clear?.();
-    console.log('%cPoe Archiver v5.1.0 starting…', 'color:#0b6; font-weight:bold');
+    console.log('%cPoe Archiver v5.2.0 starting…', 'color:#0b6; font-weight:bold');
 
     if (CFG.initialDelayMs > 0) {
       log(`Waiting for initial delay of ${CFG.initialDelayMs}ms...`);

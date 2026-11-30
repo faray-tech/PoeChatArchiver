@@ -50,7 +50,7 @@ No installation is needed. Simply copy and paste the contents of poe_autoscroll.
    - Watch the console log progress as new messages are captured:
      `[PoeArchiver] Loop 12 — messages: 48 (+6)`
 6. **Finish and Download**:
-   - **Automatic stop**: When you reach the very top of the conversation and the bot's info card becomes visible, the archiver automatically stops, converts all chat images to inline Base64, and downloads <Chat Title>.html.
+   - **Automatic stop**: When you reach the very top of the conversation and the bot's info card becomes visible, the archiver automatically stops, converts all chat images to inline Base64, and downloads <Chat Title> [<Chat ID>].html.
    - **Manual stop**: To stop archiving at any point and immediately download the collected messages, type the following in the console and press Enter:
      ```javascript
      stop();
