@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Poe Full Chat Archiver
 // @namespace    http://tampermonkey.net/
-// @version      5.3.0
+// @version      5.4.0
 // @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images and videos.
 // @match        https://poe.com/*
 // @grant        none
@@ -14,7 +14,7 @@
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // Poe Full Chat Archiver
-  // v5.3.0 — Inline Base64 images & videos, MathML & code-header support
+  // v5.4.0 — Inline Base64 images & videos, MathML & code-header support
 
   const CFG = {
     initialDelayMs: 3000,
@@ -814,6 +814,13 @@
       }
     });
 
+    // 3b. Convert command-message bot mentions (e.g. @Claude-3.5-Sonnet) into <strong>
+    rootClone.querySelectorAll('[class*="Message_commandBotName"]').forEach((span) => {
+      const strong = document.createElement('strong');
+      strong.textContent = span.textContent;
+      span.replaceWith(strong);
+    });
+
     // 4. Remove UI controls
     rootClone.querySelectorAll('button, svg, script, style, iframe').forEach((el) => el.remove());
 
@@ -1052,6 +1059,27 @@
     return parts.join('\n');
   }
 
+  function extractCommandOrFallbackBubbleClone(container) {
+    const bubbleEl = container.querySelector(SEL.bubbleContent);
+    if (!bubbleEl) return null;
+
+    const clone = bubbleEl.cloneNode(true);
+    qAll(clone, [
+      SEL.metadataContainer,
+      SEL.referencedMessage,
+      SEL.attachmentsWrapper,
+      SEL.videoAttachmentsWrapper,
+      '[class*="Message_messageTextContainer"]',
+      '[class*="VideoPlayer_"]',
+      '[data-media-type="video"]',
+      'video',
+      'img'
+    ]).forEach((el) => el.remove());
+
+    if (!norm(clone.textContent)) return null;
+    return clone;
+  }
+
   function extractDomHtmlForContainer(container) {
     const quotedHtml = extractQuotedReplyHtml(container);
 
@@ -1066,6 +1094,18 @@
       mainHtml = cleanClonedDom(clone);
     }
 
+    if (!mainHtml) {
+      const fallbackClone = extractCommandOrFallbackBubbleClone(container);
+      if (fallbackClone) {
+        const cleaned = cleanClonedDom(fallbackClone);
+        if (cleaned) {
+          mainHtml = /^<(p|div|ul|ol|blockquote|pre|table|h[1-6])\b/i.test(cleaned)
+            ? cleaned
+            : `<p>${cleaned}</p>`;
+        }
+      }
+    }
+
     const attachmentsHtml = extractAttachmentsAndExtraImagesHtml(container, proseEl);
 
     const combined = [quotedHtml, mainHtml, attachmentsHtml].filter(Boolean).join('\n');
@@ -1077,7 +1117,12 @@
       (el) => !el.closest(SEL.referencedMessage)
     );
     if (proseCandidates[0]) {
-      return norm(proseCandidates[0].textContent);
+      const proseText = norm(proseCandidates[0].textContent);
+      if (proseText) return proseText;
+    }
+    const fallbackClone = extractCommandOrFallbackBubbleClone(container);
+    if (fallbackClone) {
+      return norm(fallbackClone.textContent);
     }
     return norm(container.textContent);
   }
@@ -1664,7 +1709,7 @@
 
   async function run() {
     console.clear?.();
-    console.log('%cPoe Archiver v5.3.0 starting…', 'color:#0b6; font-weight:bold');
+    console.log('%cPoe Archiver v5.4.0 starting…', 'color:#0b6; font-weight:bold');
 
     if (CFG.initialDelayMs > 0) {
       log(`Waiting for initial delay of ${CFG.initialDelayMs}ms...`);
@@ -1699,7 +1744,7 @@
       if (loops % CFG.logEvery === 0) {
         const videoNote =
           pendingVideos > 0
-            ? ` (${pendingVideos} unloaded video(s) remaining — scroll up to the top)`
+            ? `. Scroll up to the top: ${pendingVideos} unloaded video(s) remaining.`
             : ' (keep scrolling up)';
         if (msgCount > lastMsgCount) {
           log(`Loop ${loops} — messages: ${msgCount} (+${msgCount - lastMsgCount})${pendingVideos > 0 ? videoNote : ''}`);
