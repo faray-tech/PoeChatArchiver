@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Poe Full Chat Archiver
 // @namespace    http://tampermonkey.net/
-// @version      5.4.0
-// @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images and videos.
+// @version      5.5.0
+// @description  Archives full Poe.com chats into a self-contained HTML file with inline Base64 images, videos, and audio.
 // @match        https://poe.com/*
 // @grant        none
 // @run-at       document-idle
@@ -14,7 +14,7 @@
   const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   // Poe Full Chat Archiver
-  // v5.4.0 — Inline Base64 images & videos, MathML & code-header support
+  // v5.5.0 — Inline Base64 images, videos & audio, MathML & code-header support
 
   const CFG = {
     initialDelayMs: 3000,
@@ -36,6 +36,11 @@
     inlineVideosAsBase64: true,
     maxInlineVideoSizeMB: -1,
     videoFetchTimeoutMs: 60000,
+
+    // Fetch chat audio and embed it inline as Base64 data URIs or fall back to remote URL on failure
+    inlineAudiosAsBase64: true,
+    maxInlineAudioSizeMB: -1,
+    audioFetchTimeoutMs: 60000,
 
     removeLastMessage: false
   };
@@ -116,6 +121,7 @@
     referencedMessage: '[class*="ReferencedMessage_container"]',
     attachmentsWrapper: '[class*="Attachments_attachments"]',
     videoAttachmentsWrapper: '[class*="Attachments_videoAttachment"]',
+    audioAttachmentsWrapper: '[class*="Attachments_audioAttachment"]',
     metadataContainer: '[class*="Message_messageMetadataContainer"]',
     metadataText: '[class*="Message_messageMetadataText"]',
     thinkingBlock: '[class*="MarkdownThinkingBlock_root"]'
@@ -135,13 +141,14 @@
     'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE',
     'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
     'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD',
-    'A', 'IMG', 'VIDEO', 'SOURCE', 'DETAILS', 'SUMMARY', 'DIV', 'SPAN'
+    'A', 'IMG', 'VIDEO', 'AUDIO', 'SOURCE', 'DETAILS', 'SUMMARY', 'DIV', 'SPAN'
   ]);
 
   const PRESERVED_CLASSES = new Set([
     'thinking-block',
     'chat-image',
     'chat-video',
+    'chat-audio',
     'code-lang',
     'math-block'
   ]);
@@ -279,9 +286,36 @@
     };
   }
 
+  function getAudioInfoFromElement(audio) {
+    if (!isElement(audio)) return { url: '', type: 'audio/mpeg' };
+    const sourceEl = audio.querySelector('source[src]');
+    const sourceSrc = norm(sourceEl?.getAttribute('src'));
+    const directSrc = norm(audio.getAttribute('src'));
+    const currentSrc = norm(audio.currentSrc);
+
+    const candidate =
+      (sourceSrc && !sourceSrc.startsWith('blob:') ? sourceSrc : '') ||
+      (directSrc && !directSrc.startsWith('blob:') ? directSrc : '') ||
+      (currentSrc && !currentSrc.startsWith('blob:') ? currentSrc : '') ||
+      sourceSrc ||
+      directSrc ||
+      currentSrc;
+
+    const type =
+      norm(sourceEl?.getAttribute('type')) ||
+      norm(audio.getAttribute('type')) ||
+      'audio/mpeg';
+
+    return {
+      url: resolveUrl(candidate),
+      type
+    };
+  }
+
   // --- Background Base64 Media Fetcher & Concurrency Pool ---
   const imageDataPromises = new Map();
   const videoDataPromises = new Map();
+  const audioDataPromises = new Map();
   const fetchQueue = [];
   let activeImageFetches = 0;
 
@@ -567,6 +601,147 @@
     return videoDataPromises.get(url);
   }
 
+  async function sniffAudioMime(blob, url, declaredType = 'audio/mpeg') {
+    if (blob.type && blob.type.startsWith('audio/')) {
+      return blob.type;
+    }
+    try {
+      const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      // ID3v2 tag ('ID3') or MPEG audio frame sync (0xFF followed by 0xE0..0xFF)
+      if (
+        (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+        (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+      ) {
+        return 'audio/mpeg';
+      }
+      // WAV ('RIFF' ... 'WAVE')
+      if (
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45
+      ) {
+        return 'audio/wav';
+      }
+      // Ogg ('OggS')
+      if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+        return 'audio/ogg';
+      }
+      // FLAC ('fLaC')
+      if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+        return 'audio/flac';
+      }
+      // MP4 / M4A ('ftyp' at offset 4)
+      if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+        return 'audio/mp4';
+      }
+      // WebM (0x1A 0x45 0xDF 0xA3)
+      if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+        return 'audio/webm';
+      }
+    } catch {}
+
+    if (/\.wav(?:$|\?)/i.test(url)) return 'audio/wav';
+    if (/\.ogg|\.oga|\.opus(?:$|\?)/i.test(url)) return 'audio/ogg';
+    if (/\.flac(?:$|\?)/i.test(url)) return 'audio/flac';
+    if (/\.m4a|\.mp4|\.aac(?:$|\?)/i.test(url)) return 'audio/mp4';
+    if (/\.webm(?:$|\?)/i.test(url)) return 'audio/webm';
+    if (declaredType && declaredType.startsWith('audio/')) return declaredType;
+    return 'audio/mpeg';
+  }
+
+  async function audioBlobToDataUrl(blob, url, declaredType) {
+    const mime = await sniffAudioMime(blob, url, declaredType);
+    const normalizedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
+
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Empty FileReader result for audio'));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error('FileReader error for audio'));
+      reader.readAsDataURL(normalizedBlob);
+    });
+  }
+
+  async function fetchAudioBlobWithTimeout(url, fetchOpts) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CFG.audioFetchTimeoutMs);
+    const maxBytes =
+      typeof CFG.maxInlineAudioSizeMB === 'number' && CFG.maxInlineAudioSizeMB > 0
+        ? CFG.maxInlineAudioSizeMB * 1024 * 1024
+        : -1;
+
+    try {
+      const resp = await fetch(url, { ...fetchOpts, signal: ctrl.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const contentType = lower(resp.headers.get('content-type') || '');
+      if (contentType.includes('text/html')) {
+        throw new Error('Unexpected HTML response instead of audio');
+      }
+      if (maxBytes > 0) {
+        const contentLen = Number(resp.headers.get('content-length') || 0);
+        if (contentLen > maxBytes) {
+          throw new Error(
+            `Audio size (${(contentLen / (1024 * 1024)).toFixed(1)} MB) exceeds maxInlineAudioSizeMB (${CFG.maxInlineAudioSizeMB} MB)`
+          );
+        }
+      }
+      const blob = await resp.blob();
+      if (maxBytes > 0 && blob.size > maxBytes) {
+        throw new Error(
+          `Audio size (${(blob.size / (1024 * 1024)).toFixed(1)} MB) exceeds maxInlineAudioSizeMB (${CFG.maxInlineAudioSizeMB} MB)`
+        );
+      }
+      return blob;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function downloadAudioAsDataUrl(url, declaredType = 'audio/mpeg') {
+    if (!url || url.startsWith('data:')) return url;
+
+    // 1. Standard CORS fetch
+    try {
+      const blob = await fetchAudioBlobWithTimeout(url, { mode: 'cors', credentials: 'omit' });
+      return await audioBlobToDataUrl(blob, url, declaredType);
+    } catch (e1) {
+      if (/exceeds maxInlineAudioSizeMB/i.test(e1?.message || '')) {
+        log(`Skipping Base64 for audio (keeping remote URL): ${url} — ${e1.message}`);
+        return url;
+      }
+      logd('Standard fetch failed for audio, retrying with cache reload:', url, e1?.message || e1);
+    }
+
+    // 2. Bypass non-CORS browser cache entry (created when <audio> loaded without crossorigin attr)
+    try {
+      const blob = await fetchAudioBlobWithTimeout(url, {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'reload'
+      });
+      return await audioBlobToDataUrl(blob, url, declaredType);
+    } catch (e2) {
+      log(`Could not convert audio to Base64 (keeping remote URL): ${url}`, e2?.message || e2);
+      return url;
+    }
+  }
+
+  function queueAudioFetch(rawUrl, declaredType = 'audio/mpeg') {
+    const url = resolveUrl(rawUrl);
+    if (!CFG.inlineAudiosAsBase64 || !url || url.startsWith('data:')) {
+      return Promise.resolve(url);
+    }
+    if (!audioDataPromises.has(url)) {
+      const p = enqueueTask(() => downloadAudioAsDataUrl(url, declaredType));
+      audioDataPromises.set(url, p);
+    }
+    return audioDataPromises.get(url);
+  }
+
   // --- DOM Helpers ---
   function getChatRoot() {
     return qOne(document, SEL.chatRoot) || document;
@@ -623,6 +798,25 @@
     return videos.some((v) => !getVideoInfoFromElement(v).url);
   }
 
+  function hasUnloadedAudio(container) {
+    if (!isElement(container)) return false;
+    const audioNodes = qAll(container, [
+      SEL.audioAttachmentsWrapper,
+      '[class*="CustomAudioPlayer_"]',
+      '[data-media-type="audio"]',
+      'audio'
+    ]).filter((el) => !el.closest(SEL.referencedMessage));
+
+    if (audioNodes.length === 0) return false;
+
+    const audios = Array.from(container.querySelectorAll('audio')).filter(
+      (a) => !a.closest(SEL.referencedMessage)
+    );
+    if (audios.length === 0) return true;
+
+    return audios.some((a) => !getAudioInfoFromElement(a).url);
+  }
+
   function isUserMessage(container) {
     if (!container) return false;
 
@@ -672,7 +866,11 @@
       .map((v) => getVideoInfoFromElement(v).url)
       .filter(Boolean)
       .join('|');
-    const text = `${norm(container.textContent).replace(/\s+/g, ' ').toLowerCase()}|${imgUrls}|${videoUrls}`;
+    const audioUrls = Array.from(container.querySelectorAll('audio'))
+      .map((a) => getAudioInfoFromElement(a).url)
+      .filter(Boolean)
+      .join('|');
+    const text = `${norm(container.textContent).replace(/\s+/g, ' ').toLowerCase()}|${imgUrls}|${videoUrls}|${audioUrls}`;
     const rolePrefix = isContextBreak(container) ? 'sys' : isUserMessage(container) ? 'u' : 'b';
     return `${rolePrefix}-${fnv1a(text)}`;
   }
@@ -851,8 +1049,13 @@
       const rawSrc = tag === 'IMG' ? getImageUrlFromElement(el) : null;
       const alt = tag === 'IMG' ? el.getAttribute('alt') : null;
       const videoInfo = tag === 'VIDEO' ? getVideoInfoFromElement(el) : null;
+      const audioInfo = tag === 'AUDIO' ? getAudioInfoFromElement(el) : null;
+      const isAudioSource = tag === 'SOURCE' && Boolean(el.closest('audio'));
       const sourceSrc = tag === 'SOURCE' ? resolveUrl(el.getAttribute('src')) : null;
-      const sourceType = tag === 'SOURCE' ? norm(el.getAttribute('type')) || 'video/mp4' : null;
+      const sourceType =
+        tag === 'SOURCE'
+          ? norm(el.getAttribute('type')) || (isAudioSource ? 'audio/mpeg' : 'video/mp4')
+          : null;
       const start = tag === 'OL' ? el.getAttribute('start') : null;
       const colspan = (tag === 'TD' || tag === 'TH') ? el.getAttribute('colspan') : null;
       const rowspan = (tag === 'TD' || tag === 'TH') ? el.getAttribute('rowspan') : null;
@@ -892,12 +1095,29 @@
           el.setAttribute('src', videoInfo.url);
         }
       }
+      if (tag === 'AUDIO') {
+        if (!audioInfo || !audioInfo.url) {
+          el.remove();
+          continue;
+        }
+        queueAudioFetch(audioInfo.url, audioInfo.type);
+        el.setAttribute('class', 'chat-audio');
+        el.setAttribute('controls', '');
+        el.setAttribute('preload', 'metadata');
+        if (!el.querySelector('source')) {
+          el.setAttribute('src', audioInfo.url);
+        }
+      }
       if (tag === 'SOURCE') {
         if (!sourceSrc) {
           el.remove();
           continue;
         }
-        queueVideoFetch(sourceSrc, sourceType);
+        if (isAudioSource) {
+          queueAudioFetch(sourceSrc, sourceType);
+        } else {
+          queueVideoFetch(sourceSrc, sourceType);
+        }
         el.setAttribute('src', sourceSrc);
         if (sourceType) el.setAttribute('type', sourceType);
       }
@@ -936,22 +1156,35 @@
       );
     });
 
-    if (!refBody && !refImgs.length && !refVideos.length) return '';
+    const refAudios = [];
+    ref.querySelectorAll('audio').forEach((audio) => {
+      const { url, type } = getAudioInfoFromElement(audio);
+      if (!url) return;
+      queueAudioFetch(url, type);
+      refAudios.push(
+        `<audio class="chat-audio" controls preload="metadata" src="${escapeHtml(url)}"></audio>`
+      );
+    });
+
+    if (!refBody && !refImgs.length && !refVideos.length && !refAudios.length) return '';
 
     return `<div class="quoted-reply">
       <div class="quoted-author">${escapeHtml(refAuthor)}</div>
       ${refBody ? `<div class="quoted-body">${escapeHtml(refBody)}</div>` : ''}
       ${refImgs.join('')}
       ${refVideos.join('')}
+      ${refAudios.join('')}
     </div>`;
   }
 
   function extractAttachmentsAndExtraImagesHtml(container, proseEl) {
     const imageItems = [];
     const videoItems = [];
+    const audioItems = [];
     const fileItems = [];
     const seenImgUrls = new Set();
     const seenVideoUrls = new Set();
+    const seenAudioUrls = new Set();
 
     const addImageElem = (img) => {
       if (isUiDecorationImage(img)) return;
@@ -977,10 +1210,23 @@
       );
     };
 
-    // 1. Attachments container (inline image attachments, video attachments, and downloadable file cards)
-    const wraps = qAll(container, [SEL.attachmentsWrapper, SEL.videoAttachmentsWrapper]).filter(
-      (w) => !w.closest(SEL.referencedMessage)
-    );
+    const addAudioElem = (audio) => {
+      const { url, type } = getAudioInfoFromElement(audio);
+      if (!url || seenAudioUrls.has(url)) return;
+      seenAudioUrls.add(url);
+      queueAudioFetch(url, type);
+
+      audioItems.push(
+        `<audio class="chat-audio" controls preload="metadata" src="${escapeHtml(url)}"></audio>`
+      );
+    };
+
+    // 1. Attachments container (inline image attachments, video attachments, audio attachments, and downloadable file cards)
+    const wraps = qAll(container, [
+      SEL.attachmentsWrapper,
+      SEL.videoAttachmentsWrapper,
+      SEL.audioAttachmentsWrapper
+    ]).filter((w) => !w.closest(SEL.referencedMessage));
 
     for (const wrap of wraps) {
       // Image attachments (e.g., <img class="FileInfo_interactiveImage__... Attachments_attachment__...">)
@@ -988,6 +1234,9 @@
 
       // Video attachments (e.g., <div class="Attachments_videoAttachment__..."><video><source src="..."></video></div>)
       wrap.querySelectorAll('video').forEach(addVideoElem);
+
+      // Audio attachments (e.g., <div class="Attachments_audioAttachment__..."><audio src="..."></audio></div>)
+      wrap.querySelectorAll('audio').forEach(addAudioElem);
 
       // Non-image file attachments (e.g., PDF / HTML / TXT cards)
       wrap.querySelectorAll('a[href], [class*="FileInfo_fileInfo"]').forEach((node) => {
@@ -1018,7 +1267,7 @@
       });
     }
 
-    // 2. Any bot-generated or media images/videos inside Message_bubbleContent outside Prose_prose & Attachments
+    // 2. Any bot-generated or media images/videos/audios inside Message_bubbleContent outside Prose_prose & Attachments
     const bubble = container.querySelector(SEL.bubbleContent);
     if (bubble) {
       bubble.querySelectorAll('img').forEach((img) => {
@@ -1026,6 +1275,7 @@
         if (
           img.closest(SEL.attachmentsWrapper) ||
           img.closest(SEL.videoAttachmentsWrapper) ||
+          img.closest(SEL.audioAttachmentsWrapper) ||
           img.closest(SEL.referencedMessage)
         ) {
           return;
@@ -1038,11 +1288,25 @@
         if (
           video.closest(SEL.attachmentsWrapper) ||
           video.closest(SEL.videoAttachmentsWrapper) ||
+          video.closest(SEL.audioAttachmentsWrapper) ||
           video.closest(SEL.referencedMessage)
         ) {
           return;
         }
         addVideoElem(video);
+      });
+
+      bubble.querySelectorAll('audio').forEach((audio) => {
+        if (proseEl && proseEl.contains(audio)) return;
+        if (
+          audio.closest(SEL.attachmentsWrapper) ||
+          audio.closest(SEL.videoAttachmentsWrapper) ||
+          audio.closest(SEL.audioAttachmentsWrapper) ||
+          audio.closest(SEL.referencedMessage)
+        ) {
+          return;
+        }
+        addAudioElem(audio);
       });
     }
 
@@ -1052,6 +1316,9 @@
     }
     if (videoItems.length) {
       parts.push(`<div class="video-attachments">${videoItems.join('\n')}</div>`);
+    }
+    if (audioItems.length) {
+      parts.push(`<div class="audio-attachments">${audioItems.join('\n')}</div>`);
     }
     if (fileItems.length) {
       parts.push(`<div class="attachments">${fileItems.join('')}</div>`);
@@ -1069,11 +1336,16 @@
       SEL.referencedMessage,
       SEL.attachmentsWrapper,
       SEL.videoAttachmentsWrapper,
+      SEL.audioAttachmentsWrapper,
       '[class*="Message_messageTextContainer"]',
       '[class*="VideoPlayer_"]',
+      '[class*="CustomAudioPlayer_"]',
       '[data-media-type="video"]',
+      '[data-media-type="audio"]',
       'video',
-      'img'
+      'audio',
+      'img',
+      'input'
     ]).forEach((el) => el.remove());
 
     if (!norm(clone.textContent)) return null;
@@ -1336,7 +1608,10 @@
 
     for (let i = 0; i < containers.length; i++) {
       const container = containers[i];
-      if (!allowIncomplete && (isIncompleteMessage(container) || hasUnloadedVideo(container))) {
+      if (
+        !allowIncomplete &&
+        (isIncompleteMessage(container) || hasUnloadedVideo(container) || hasUnloadedAudio(container))
+      ) {
         continue;
       }
 
@@ -1478,6 +1753,61 @@
     log(`Embedded ${embeddedCount} video instance(s) into HTML.`);
   }
 
+  async function embedBase64AudiosIntoMessages(messages) {
+    if (!CFG.inlineAudiosAsBase64) return;
+
+    const neededAudios = new Map();
+    const probeTpl = document.createElement('template');
+
+    for (const msg of messages) {
+      if (!msg.html || !msg.html.includes('<audio')) continue;
+      probeTpl.innerHTML = msg.html;
+      probeTpl.content.querySelectorAll('audio[src], audio source[src]').forEach((el) => {
+        const src = resolveUrl(el.getAttribute('src'));
+        const type = norm(el.getAttribute('type')) || 'audio/mpeg';
+        if (src && !src.startsWith('data:')) {
+          neededAudios.set(src, type);
+        }
+      });
+    }
+
+    if (neededAudios.size === 0) return;
+
+    log(`Embedding ${neededAudios.size} audio file(s) as inline Base64...`);
+
+    const resolvedMap = new Map();
+    await Promise.all(
+      Array.from(neededAudios.entries()).map(async ([url, type]) => {
+        const dataUrl = await queueAudioFetch(url, type);
+        resolvedMap.set(url, dataUrl);
+      })
+    );
+
+    let embeddedCount = 0;
+    for (const msg of messages) {
+      if (!msg.html || !msg.html.includes('<audio')) continue;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = msg.html;
+      let changed = false;
+
+      tpl.content.querySelectorAll('audio[src], audio source[src]').forEach((el) => {
+        const src = resolveUrl(el.getAttribute('src'));
+        const replacement = resolvedMap.get(src);
+        if (replacement && replacement !== src) {
+          el.setAttribute('src', replacement);
+          changed = true;
+          if (replacement.startsWith('data:')) embeddedCount++;
+        }
+      });
+
+      if (changed) {
+        msg.html = tpl.innerHTML;
+      }
+    }
+
+    log(`Embedded ${embeddedCount} audio instance(s) into HTML.`);
+  }
+
   function sortMessagesChronologically(messages) {
     return [...messages].sort((a, b) => {
       if (a.numericId !== null && b.numericId !== null && a.numericId !== b.numericId) {
@@ -1575,6 +1905,9 @@
   .chat-video, .content video { display: block; width: 100%; max-width: 100%; max-height: 540px; height: auto; border-radius: 10px; margin: 8px 0; background: #000; box-shadow: 0 1px 4px rgba(0,0,0,.16); }
   .video-attachments { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; width: 100%; }
   .video-attachments .chat-video { margin: 0; }
+  .chat-audio, .content audio { display: block; width: 100%; max-width: 420px; min-width: 260px; height: 40px; margin: 8px 0; }
+  .audio-attachments { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; width: 100%; }
+  .audio-attachments .chat-audio { margin: 0; }
   .quoted-reply { margin-bottom: 10px; padding: 8px 10px; border-left: 3px solid rgba(128,128,128,.55); background: rgba(0,0,0,.06); border-radius: 6px; font-size: 13px; }
   .message.user .quoted-reply { border-left-color: rgba(255,255,255,.75); background: rgba(0,0,0,.18); }
   .quoted-author { font-weight: 600; margin-bottom: 3px; }
@@ -1608,14 +1941,14 @@
     for (const c of containers) {
       const id = getContainerId(c);
       if (seen.has(id)) continue;
-      if (hasUnloadedVideo(c)) count++;
+      if (hasUnloadedVideo(c) || hasUnloadedAudio(c)) count++;
     }
     return count;
   }
 
   function chatHasVideos() {
-    if (videoDataPromises.size > 0) return true;
-    if (results.some((r) => r.html && r.html.includes('<video'))) return true;
+    if (videoDataPromises.size > 0 || audioDataPromises.size > 0) return true;
+    if (results.some((r) => r.html && (r.html.includes('<video') || r.html.includes('<audio')))) return true;
     const root = getChatRoot();
     return Boolean(
       qOne(root, [
@@ -1623,7 +1956,11 @@
         '[class*="VideoPlayer_videoContainer"]',
         '[class*="VideoPlayer_mediaPlayer"]',
         '[data-media-type="video"]',
-        'video'
+        'video',
+        SEL.audioAttachmentsWrapper,
+        '[class*="CustomAudioPlayer_"]',
+        '[data-media-type="audio"]',
+        'audio'
       ])
     );
   }
@@ -1660,6 +1997,7 @@
 
     await embedBase64ImagesIntoMessages(sortedMsgs);
     await embedBase64VideosIntoMessages(sortedMsgs);
+    await embedBase64AudiosIntoMessages(sortedMsgs);
 
     const timeline = buildTimelineWithDates(sortedMsgs);
     const title = getChatTitle();
@@ -1709,7 +2047,7 @@
 
   async function run() {
     console.clear?.();
-    console.log('%cPoe Archiver v5.4.0 starting…', 'color:#0b6; font-weight:bold');
+    console.log('%cPoe Archiver v5.5.0 starting…', 'color:#0b6; font-weight:bold');
 
     if (CFG.initialDelayMs > 0) {
       log(`Waiting for initial delay of ${CFG.initialDelayMs}ms...`);
